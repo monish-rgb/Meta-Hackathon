@@ -25,6 +25,7 @@ import EventFeed from './components/EventFeed';
 import EvidenceWall from './components/EvidenceWall';
 import ChallengePanel from './components/ChallengePanel';
 import LineageGraph from './components/LineageGraph';
+import ResourcesPanel from './components/ResourcesPanel';
 import RunsPanel from './components/RunsPanel';
 import SimulatorPanel from './components/SimulatorPanel';
 
@@ -184,41 +185,11 @@ export default function App() {
         </section>
         <section className="panel wide">
           <h2>Resources</h2>
-          {resources.length === 0 ? (
-            <p className="muted">No resources yet.</p>
-          ) : (
-            <table className="table">
-              <thead>
-                <tr>
-                  <th>resource_id</th>
-                  <th>kind</th>
-                  <th>project</th>
-                  <th>tenant</th>
-                  <th>label</th>
-                  <th>version</th>
-                </tr>
-              </thead>
-              <tbody>
-                {resources.map((r: Resource) => (
-                  <tr key={r.resource_id}>
-                    <td>
-                      <code>{r.resource_id}</code>
-                    </td>
-                    <td>{r.kind}</td>
-                    <td>{r.project}</td>
-                    <td>{r.tenant ?? r.project}</td>
-                    <td>
-                      {r.sensitivity}
-                      {(r.compartments ?? []).length > 0
-                        ? ` / ${(r.compartments ?? []).join(', ')}`
-                        : ''}
-                    </td>
-                    <td>{r.version ?? 1}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
+          <ResourcesPanel
+            resources={resources}
+            hasAdminKey={hasAdminKey}
+            onChanged={() => void refresh()}
+          />
         </section>
         <section className="panel wide">
           <h2>Alerts — blocked attempts ({alerts.length})</h2>

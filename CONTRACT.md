@@ -630,3 +630,37 @@ Additive; the Tier 1–4 deterministic core is unchanged.
   means exactly "this run's gateway access is revoked"; it does not
   claim any worker process was stopped.
 
+---
+
+# Artifact restore amendment
+
+Additive. Restore never rewrites history: it copies an earlier
+`artifact_versions` row forward as a new version.
+
+- `POST /artifacts/{resource_id}/restore` with `{"version": int >= 1}`.
+  Authenticated by a run bearer token **or** the admin key
+  (`X-Admin-Key` / Bearer admin key). Missing/invalid credentials
+  return 401 (`auth-failed` for a bad run token, otherwise
+  `admin-required`). Unknown resource or version returns 404 and
+  records a blocked event.
+- Run-token restores keep the existing write checks, in order:
+  suspended run → YAML policy for `write` → flow check →
+  `scan_write`. Denials use the same policy ids as tool writes
+  (`run-suspended`, `deny-cross-project`,
+  `deny-insufficient-clearance`, `deny-write-down`, `detect-*`) and
+  suspend on `deny_and_suspend`.
+- Admin (dashboard) restores keep the admin boundary. They still run
+  `scan_write` against the resource's own project and sensitivity so
+  restoring history cannot skip content detection.
+- On allow, resource content, the appended version, and the audit
+  event commit in one transaction. The new version's `created_by` is
+  the run id, or `"admin"` for a dashboard restore. The event
+  `operation` is `restore` and `policy_id` is `artifact-restored`.
+  Event reasons never contain canary values.
+- Externalised resources cannot be restored through this endpoint
+  (409 `external-resource-restore-unsupported`) so the gateway store
+  cannot diverge from the tool backend.
+- The dashboard Resources panel lists versions from
+  `GET /artifacts/{id}/versions` and offers Restore on non-current
+  versions.
+

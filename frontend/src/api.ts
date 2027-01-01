@@ -137,6 +137,44 @@ export const reactivateRun = (runId: string) =>
 
 export const listResources = () => req<Resource[]>('/resources');
 
+export interface ArtifactVersion {
+  resource_id: string;
+  version: number;
+  content: string;
+  created_by?: string | null;
+  sensitivity: number;
+  compartments?: string[];
+  content_hash?: string | null;
+  created_at: string;
+}
+
+export interface RestoreResult {
+  decision: string;
+  reason: string;
+  policy_id: string;
+  event_id: number | null;
+  resource_id: string;
+  restored_from: number;
+  version: number;
+  created_by?: string | null;
+  content_hash?: string | null;
+}
+
+export const listArtifactVersions = (resourceId: string) =>
+  req<ArtifactVersion[]>(
+    `/artifacts/${encodeURIComponent(resourceId)}/versions`,
+  );
+
+export const restoreArtifactVersion = (resourceId: string, version: number) =>
+  req<RestoreResult>(
+    `/artifacts/${encodeURIComponent(resourceId)}/restore`,
+    {
+      method: 'POST',
+      admin: true,
+      body: JSON.stringify({ version }),
+    },
+  );
+
 export function listEvents(params?: {
   run_id?: string;
   decision?: string;

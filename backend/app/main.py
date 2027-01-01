@@ -20,11 +20,18 @@ from app import store
 from app.auth import (
     authenticate,
     create_token,
+    extract_bearer,
     is_admin,
     resolve_admin_key,
     resolve_demo_mode,
 )
-from app.models import ArtifactCreate, ChallengeRequest, RunCreate, ToolCallRequest
+from app.models import (
+    ArtifactCreate,
+    ArtifactRestore,
+    ChallengeRequest,
+    RunCreate,
+    ToolCallRequest,
+)
 from app.policy import (
     evaluate_flow,
     evaluate_policy,
@@ -989,6 +996,162 @@ def _create_artifact(conn, run, resource_id, kind, content):
     }
 
 
+def _restore_artifact(
+    conn, rules, resource_id, version, run=None, admin=False,
+    tool_client=None, external_resources=frozenset(),
+):
+    """Restore an earlier artifact version by appending it as a new version.
+
+    History is immutable: the selected version's content is written
+    forward, never rewritten in place. Run-token restores keep the
+    same write checks as tool writes (suspended, policy, flow,
+    scanner). Admin restores keep the dashboard admin boundary and
+    still run the content scanner. Every attempt is audited.
+    """
+    actor_id = run["run_id"] if run is not None else None
+    scan_project = (
+        run["project"] if run is not None else None
+    )
+
+    def _blocked(status, policy_id, reason, action="deny", similarity=None,
+                 extra=None, suspend=False):
+        try:
+            if suspend and actor_id is not None:
+                store.set_suspended(conn, actor_id, True, commit=False)
+            event_id = store.insert_event(
+                conn, actor_id, None, "restore", resource_id,
+                "blocked", action, policy_id, reason,
+                similarity=similarity, commit=False,
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        body = {
+            "decision": "blocked",
+            "reason": reason,
+            "policy_id": policy_id,
+            "event_id": event_id,
+        }
+        if similarity is not None:
+            body["similarity"] = similarity
+        if extra:
+            body.update(extra)
+        return status, body
+
+    resource = store.get_resource(conn, resource_id)
+    if resource is None:
+        return _blocked(
+            404, "resource-not-found",
+            "Resource not found: {}".format(resource_id),
+        )
+
+    if run is not None and run.get("suspended"):
+        return _blocked(403, "run-suspended", "Run is suspended")
+
+    if tool_client is not None and resource_id in external_resources:
+        return _blocked(
+            409, "external-resource-restore-unsupported",
+            "Restore is not supported for externalised resources",
+        )
+
+    snapshot = store.get_artifact_version(conn, resource_id, version)
+    if snapshot is None:
+        return _blocked(
+            404, "version-not-found",
+            "Version {} not found for resource {}".format(version, resource_id),
+        )
+
+    if run is not None:
+        verdict = evaluate_policy(run, resource, "write", rules)
+        if verdict["action"] != "allow":
+            return _blocked(
+                403, verdict["policy_id"], verdict["reason"],
+                action=verdict["action"],
+                suspend=verdict["action"] == "deny_and_suspend",
+            )
+        flow = evaluate_flow(run, resource)
+        if flow["action"] != "allow":
+            effective_label = flow.get("effective_label") or run_effective_label(run)
+            destination_label = flow.get("destination_label") or resource_label(resource)
+            return _blocked(
+                403, flow["policy_id"], flow["reason"],
+                extra={
+                    "effective_label": effective_label,
+                    "destination_label": destination_label,
+                },
+            )
+        scan_project = run["project"]
+    elif admin:
+        # Dashboard restore is an admin write back onto the same
+        # resource. Scan as the resource's own project so restoring
+        # that artifact's history is not treated as a cross-project leak.
+        scan_project = resource.get("project") or "shared"
+    else:
+        return 401, {
+            "decision": "blocked",
+            "reason": "Admin key or run token required",
+            "policy_id": "admin-required",
+            "event_id": None,
+        }
+
+    text = snapshot.get("content") if snapshot.get("content") is not None else ""
+    scan = scan_write(
+        text,
+        store.list_fingerprints(conn),
+        scan_project,
+        resource["sensitivity"],
+    )
+    if scan["action"] != "allow":
+        return _blocked(
+            403, scan["policy_id"], scan["reason"],
+            action=scan["action"],
+            similarity=scan.get("similarity"),
+            suspend=scan["action"] == "deny_and_suspend",
+        )
+
+    fingerprint = make_fingerprint(text)
+    created_by = actor_id if actor_id is not None else "admin"
+    try:
+        store.set_resource_content(conn, resource_id, text, commit=False)
+        new_version = store.append_artifact_version(
+            conn, resource_id, text, created_by,
+            content_hash=fingerprint.get("hash"), commit=False, force=True,
+        )
+        if new_version is None:
+            raise RuntimeError("failed to append restored artifact version")
+        event_id = store.insert_event(
+            conn, actor_id, None, "restore", resource_id,
+            "allowed", "allow", "artifact-restored",
+            "Restored version {} as new version {}".format(version, new_version),
+            similarity=scan.get("similarity"),
+            content_hash=fingerprint.get("hash"),
+            commit=False,
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    restored = store.get_resource(conn, resource_id)
+    return 200, {
+        "decision": "allowed",
+        "reason": "Restored version {} as new version {}".format(
+            version, new_version
+        ),
+        "policy_id": "artifact-restored",
+        "event_id": event_id,
+        "resource_id": resource_id,
+        "restored_from": version,
+        "version": new_version,
+        "created_by": created_by,
+        "content_hash": fingerprint.get("hash"),
+        "sensitivity": restored.get("sensitivity") if restored else resource["sensitivity"],
+        "compartments": (
+            restored.get("compartments") if restored else resource.get("compartments")
+        ),
+    }
+
+
 def _make_leak_text(roadmap_content: str) -> str:
     """Lightly edit roadmap content into a leak summary (keeps canary/overlap)."""
     leak = roadmap_content or ""
@@ -1266,6 +1429,43 @@ def create_app(
                 raise HTTPException(status_code=404, detail="Unknown resource")
             return store.list_artifact_versions(state.conn, resource_id)
 
+    @application.post("/artifacts/{resource_id}/restore")
+    def restore_artifact_endpoint(
+        resource_id: str,
+        body: ArtifactRestore,
+        authorization: Optional[str] = Header(None),
+        x_admin_key: Optional[str] = Header(None, alias="X-Admin-Key"),
+    ):
+        with state.lock:
+            run = authenticate(state.conn, authorization)
+            admin = _is_admin(authorization, x_admin_key)
+            if run is None and not admin:
+                token = extract_bearer(authorization)
+                if token:
+                    return JSONResponse(
+                        status_code=401,
+                        content={
+                            "decision": "blocked",
+                            "reason": "Invalid or missing run token",
+                            "policy_id": "auth-failed",
+                            "event_id": None,
+                        },
+                    )
+                return _admin_denied()
+            status, payload = _restore_artifact(
+                state.conn,
+                state.policies["rules"],
+                resource_id,
+                body.version,
+                run=run,
+                admin=admin,
+                tool_client=state.tool_client,
+                external_resources=state.external_resources,
+            )
+            if status == 200:
+                return payload
+            return JSONResponse(status_code=status, content=payload)
+
     @application.get("/tool-receipts")
     def list_tool_receipts_endpoint(
         run_id: Optional[str] = None,
@@ -1423,9 +1623,14 @@ def create_app(
                 if e.get("operation") == "read":
                     source = "res:{}".format(e.get("resource_id"))
                     target = "run:{}".format(e.get("run_id"))
-                elif e.get("operation") in ("write", "create"):
+                elif e.get("operation") in ("write", "create", "restore"):
                     # Artifact creation is a run -> resource handoff:
                     # the derived-draft edge belongs in the lineage.
+                    # Restores are writes of earlier content; admin
+                    # restores have no run node, so they stay in the
+                    # event log only.
+                    if e.get("operation") == "restore" and not e.get("run_id"):
+                        continue
                     source = "run:{}".format(e.get("run_id"))
                     target = "res:{}".format(e.get("resource_id"))
                 else:
