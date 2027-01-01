@@ -601,6 +601,18 @@ def list_artifact_versions(conn, resource_id) -> list:
     return out
 
 
+def get_artifact_version(conn, resource_id, version) -> Optional[dict]:
+    row = conn.execute(
+        "SELECT * FROM artifact_versions WHERE resource_id = ? AND version = ?",
+        (resource_id, version),
+    ).fetchone()
+    if row is None:
+        return None
+    d = dict(row)
+    d["compartments"] = _parse_stored_list(d.get("compartments"))
+    return d
+
+
 def insert_execution_receipt(
     conn, run_id, tool, operation, resource_id, version=None, commit=True
 ) -> int:

@@ -33,3 +33,7 @@ class ArtifactCreate(BaseModel):
     resource_id: str = Field(pattern=r"^[a-z0-9][a-z0-9-_]*$")
     kind: Literal["doc", "kv"]
     content: str = ""
+
+
+class ArtifactRestore(BaseModel):
+    version: int = Field(ge=1)
